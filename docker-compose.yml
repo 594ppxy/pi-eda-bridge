@@ -1,0 +1,21 @@
+services:
+  relay:
+    build:
+      context: .
+      dockerfile: relay/Dockerfile
+    container_name: eda-bridge-relay
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8080}:8080"
+    environment:
+      # 管理令牌：留空则首次启动自动生成并存入数据卷 admin-token.txt
+      ADMIN_TOKEN: "${ADMIN_TOKEN:-}"
+      # 对外地址（反代/隧道后的 https 域名），仅用于启动提示与错误信息
+      PUBLIC_URL: "${PUBLIC_URL:-http://127.0.0.1:8080}"
+      EDA_ACCOUNT_URL: "${EDA_ACCOUNT_URL:-/}"
+      DATA_DIR: /data
+    volumes:
+      - eda-bridge-data:/data
+
+volumes:
+  eda-bridge-data:
