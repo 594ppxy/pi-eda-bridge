@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="zh-Hans">
+	<head>
+		<title>Pi 云端桥接</title>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<style>
+			* { box-sizing: border-box; }
+			body {
+				margin: 0; padding: 16px;
+				font-family: -apple-system, "PingFang SC", "Microsoft YaHei", sans-serif;
+				font-size: 13px; color: #1f2328; background: #fff;
+			}
+			h1 { font-size: 15px; margin: 0 0 4px; }
+			.sub { color: #6a737d; margin-bottom: 14px; line-height: 1.5; }
+			.status {
+				display: flex; align-items: center; gap: 8px;
+				padding: 10px 12px; border: 1px solid #e1e4e8; border-radius: 8px;
+				margin-bottom: 14px; background: #f6f8fa;
+			}
+			.dot { width: 10px; height: 10px; border-radius: 50%; background: #b0b7bf; flex: none; }
+			.dot.connected { background: #2da44e; }
+			.dot.connecting, .dot.pairing { background: #d4a017; }
+			.dot.error { background: #cf222e; }
+			#statusText { font-weight: 600; }
+			#statusDetail { color: #6a737d; word-break: break-all; }
+			label { display: block; margin: 12px 0 4px; font-weight: 600; }
+			input[type="text"] {
+				width: 100%; padding: 8px 10px; border: 1px solid #d0d7de;
+				border-radius: 6px; font-size: 13px; outline: none;
+			}
+			input[type="text"]:focus { border-color: #0969da; }
+			#code { text-transform: uppercase; letter-spacing: 2px; font-size: 15px; text-align: center; }
+			.hint { color: #6a737d; margin-top: 4px; line-height: 1.5; }
+			.row { display: flex; gap: 8px; margin-top: 16px; }
+			button {
+				flex: 1; padding: 9px 0; border-radius: 6px; font-size: 13px;
+				border: 1px solid #d0d7de; background: #f6f8fa; cursor: pointer;
+			}
+			button:hover { background: #eef1f4; }
+			button.primary { background: #f97316; border-color: #f97316; color: #fff; font-weight: 600; }
+			button.primary:hover { background: #ea580c; }
+			button.danger { color: #cf222e; }
+			.switch-row {
+				display: flex; align-items: flex-start; gap: 8px; margin-top: 16px;
+				padding: 10px 12px; border: 1px solid #e1e4e8; border-radius: 8px;
+			}
+			.switch-row input { margin-top: 2px; }
+			.switch-row .t { font-weight: 600; }
+			#warn {
+				display: none; margin-top: 14px; padding: 10px 12px; border-radius: 8px;
+				background: #fff8e5; border: 1px solid #f0d48a; color: #7a5b00; line-height: 1.6;
+			}
+		</style>
+	</head>
+	<body>
+		<h1>Pi 云端桥接</h1>
+		<div class="sub">云端 AI 经 MCP 操控本地 EDA，默认只读。连接前请先在扩展设置里开启「允许外部交互」权限。</div>
+
+		<div class="status">
+			<div class="dot" id="dot"></div>
+			<div>
+				<div id="statusText">正在获取状态…</div>
+				<div id="statusDetail"></div>
+			</div>
+		</div>
+
+		<label for="serverUrl">服务器地址</label>
+		<input type="text" id="serverUrl" value="wss://ppx945.cc.cd/eda-ws" spellcheck="false" />
+
+		<label for="code">配对码</label>
+		<input type="text" id="code" placeholder="XXXX-XXXX" spellcheck="false" autocomplete="off" />
+		<div class="hint" id="codeHint">在云端 Pi 里生成配对码后填到这里。已绑定时可留空直接连接。</div>
+
+		<div class="switch-row">
+			<input type="checkbox" id="allowWrite" />
+			<div>
+				<div class="t">允许写操作 / 执行 JS</div>
+				<div class="hint">默认关闭（只读：读取、导航、导出文件、invoke 只读白名单可用）。开启后云端 AI 可执行任意 JS 修改工程、创建工程/文档、打开下单页（不会自动付款，下单需你本人确认）。只在信任当前云端会话时开启，用完建议关闭。</div>
+			</div>
+		</div>
+
+		<div class="row">
+			<button class="primary" id="connectBtn">连接</button>
+			<button id="disconnectBtn">断开</button>
+			<button class="danger" id="unbindBtn">解绑</button>
+		</div>
+
+		<div id="warn"></div>
+
+		<script>
+			// 面板与主线程通信：优先 eda.sys_MessageBus，拿不到 eda 时退 postMessage。
+			// 面板不直接调用其它 eda.* API，配置与连接动作全由主线程执行。
+			var TOPIC_CMD = 'pi-bridge:cmd';
+			var TOPIC_STATE = 'pi-bridge:state';
+			var hasBus = typeof eda !== 'undefined' && eda && eda.sys_MessageBus;
+			var gotState = false;
+
+			function send(msg) {
+				if (hasBus) {
+					try { eda.sys_MessageBus.publish(TOPIC_CMD, msg); return; } catch (e) { /* 落到 postMessage */ }
+				}
+				try {
+					var payload = Object.assign({ __piBridge: true }, msg);
+					window.parent.postMessage(payload, '*');
+				} catch (e) { /* 实在发不出去就靠 warn 提示 */ }
+			}
+
+			var STATUS_TEXT = {
+				disconnected: '未连接',
+				connecting: '连接中…',
+				pairing: '配对中…',
+				connected: '已连接',
+				error: '出错',
+			};
+
+			function render(state) {
+				if (!state || typeof state.status !== 'string') return;
+				gotState = true;
+				document.getElementById('warn').style.display = 'none';
+				var dot = document.getElementById('dot');
+				dot.className = 'dot ' + state.status;
+				document.getElementById('statusText').textContent = STATUS_TEXT[state.status] || state.status;
+				var detail = [];
+				detail.push(state.paired ? ('已绑定' + (state.deviceId ? ' · 设备 ' + state.deviceId : '')) : '未绑定');
+				if (state.lastError) detail.push(state.lastError);
+				document.getElementById('statusDetail').textContent = detail.join(' · ');
+				var urlInput = document.getElementById('serverUrl');
+				if (state.serverUrl && document.activeElement !== urlInput) urlInput.value = state.serverUrl;
+				document.getElementById('allowWrite').checked = !!state.allowWrite;
+				if (state.paired) {
+					document.getElementById('codeHint').textContent = '已绑定，配对码可留空直接连接；填新配对码会重新绑定。';
+				}
+			}
+
+			if (hasBus) {
+				try { eda.sys_MessageBus.subscribe(TOPIC_STATE, render); } catch (e) { hasBus = false; }
+			}
+			window.addEventListener('message', function (event) {
+				var data = event && event.data;
+				if (data && data.__piBridgeState === true) render(data.state);
+			});
+
+			document.getElementById('connectBtn').addEventListener('click', function () {
+				send({
+					cmd: 'connect',
+					serverUrl: document.getElementById('serverUrl').value.trim(),
+					code: document.getElementById('code').value.trim(),
+					allowWrite: document.getElementById('allowWrite').checked,
+				});
+			});
+			document.getElementById('disconnectBtn').addEventListener('click', function () {
+				send({ cmd: 'disconnect' });
+			});
+			document.getElementById('unbindBtn').addEventListener('click', function () {
+				if (window.confirm('解绑后需重新输入配对码才能连接，确定解绑？')) send({ cmd: 'unbind' });
+			});
+			document.getElementById('allowWrite').addEventListener('change', function (e) {
+				send({ cmd: 'setAllowWrite', value: !!e.target.checked });
+			});
+
+			send({ cmd: 'getState' });
+			// 面板打开期间轮询状态，覆盖订阅前错过的发布
+			setInterval(function () { send({ cmd: 'getState' }); }, 2000);
+			setTimeout(function () {
+				if (!gotState) {
+					var warn = document.getElementById('warn');
+					warn.style.display = 'block';
+					warn.textContent = '面板没能和扩展主线程通信。请关闭面板，改用顶部菜单「Pi 云端桥接 → 输入配对码」连接，并确认已开启「允许外部交互」权限。';
+				}
+			}, 4000);
+		</script>
+	</body>
+</html>

@@ -1,0 +1,116 @@
+{
+	"name": "pi-eda-bridge",
+	"uuid": "dd9c6265279245ec8a0027d4612ad071",
+	"displayName": "Pi 云端桥接",
+	"description": "把本地嘉立创 EDA 专业版桥接到云端 Pi：云端 AI 经 MCP 操控本地 EDA 读取工程/器件/DRC、导航打开工程与文档、导出 Gerber/BOM/网表/PDF/PNG/STEP 等制造文件，并可用 invoke 执行官方 API JS（默认只读白名单）。面板「允许写操作 / 执行 JS」开关默认关闭；开启后才可执行任意 JS 修改工程、创建工程/文档、打开下单页（不会自动付款）。需开启扩展的「允许外部交互」权限，并用配对码绑定。",
+	"version": "0.2.1",
+	"publisher": "Pi",
+	"engines": {
+		"eda": "^3.2.0"
+	},
+	"license": "MIT",
+	"repository": {
+		"type": "extension-store",
+		"url": ""
+	},
+	"categories": "Other",
+	"keywords": [
+		"Tool",
+		"MCP",
+		"AI"
+	],
+	"images": {
+		"logo": "./images/logo.png"
+	},
+	"homepage": "",
+	"bugs": "",
+	"activationEvents": {},
+	"entry": "./dist/index",
+	"dependentExtensions": {},
+	"headerMenus": {
+		"home": [
+			{
+				"id": "piBridgeHome",
+				"title": "Pi 云端桥接",
+				"menuItems": [
+					{
+						"id": "openPanel",
+						"title": "打开面板",
+						"registerFn": "openPanel"
+					},
+					{
+						"id": "showStatus",
+						"title": "连接状态",
+						"registerFn": "showStatus"
+					},
+					{
+						"id": "pairByDialog",
+						"title": "输入配对码",
+						"registerFn": "pairByDialog"
+					},
+					{
+						"id": "disconnectBridge",
+						"title": "断开连接",
+						"registerFn": "disconnectBridge"
+					}
+				]
+			}
+		],
+		"sch": [
+			{
+				"id": "piBridgeSch",
+				"title": "Pi 云端桥接",
+				"menuItems": [
+					{
+						"id": "openPanel",
+						"title": "打开面板",
+						"registerFn": "openPanel"
+					},
+					{
+						"id": "showStatus",
+						"title": "连接状态",
+						"registerFn": "showStatus"
+					},
+					{
+						"id": "pairByDialog",
+						"title": "输入配对码",
+						"registerFn": "pairByDialog"
+					},
+					{
+						"id": "disconnectBridge",
+						"title": "断开连接",
+						"registerFn": "disconnectBridge"
+					}
+				]
+			}
+		],
+		"pcb": [
+			{
+				"id": "piBridgePcb",
+				"title": "Pi 云端桥接",
+				"menuItems": [
+					{
+						"id": "openPanel",
+						"title": "打开面板",
+						"registerFn": "openPanel"
+					},
+					{
+						"id": "showStatus",
+						"title": "连接状态",
+						"registerFn": "showStatus"
+					},
+					{
+						"id": "pairByDialog",
+						"title": "输入配对码",
+						"registerFn": "pairByDialog"
+					},
+					{
+						"id": "disconnectBridge",
+						"title": "断开连接",
+						"registerFn": "disconnectBridge"
+					}
+				]
+			}
+		]
+	}
+}
