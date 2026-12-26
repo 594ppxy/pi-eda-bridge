@@ -1,0 +1,12 @@
+node_modules/
+extension/build/
+*.eext
+__pycache__/
+*.pyc
+.env
+*.token
+*.key
+.test-token
+data/
+*.db
+admin-token.txt

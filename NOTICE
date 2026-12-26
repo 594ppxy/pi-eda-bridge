@@ -1,0 +1,12 @@
+Pi EDA Bridge
+Copyright (c) 2026 Pi
+
+This project is licensed under the MIT License (see LICENSE), except:
+
+- extension/ scaffold, build tooling and config derived from the official
+  easyeda-api-sdk (https://github.com/easyeda/easyeda-api-sdk),
+  Apache License 2.0 (see extension/LICENSE).
+- relay/api-index.json is generated from @jlceda/pro-api-types
+  (Apache License 2.0) by relay/gen_api_index.py.
+- Format notes in relay/eda_relay.py are distilled from the official
+  easyeda-client-cli documentation (Apache License 2.0).
