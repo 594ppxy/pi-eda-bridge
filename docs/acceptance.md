@@ -1,7 +1,7 @@
 # 目标验收表 / Acceptance checklist
 
 对照官方 easyeda-client-cli 能力面逐项验收（细节与差距见
-[official-cli-parity.md](official-cli-parity.md)）。状态截至 v0.2.1，
+[official-cli-parity.md](official-cli-parity.md)）。状态截至 v0.3.0，
 2026-12-26 真机（嘉立创 EDA 专业版网页版 V4.1.140）验证。
 
 | 目标 | 验收方式 | 状态 |
@@ -17,6 +17,8 @@
 | 建工程/建文档 | 写开关开后 `project_create`/`document_create` | ⚠️ 已实现，待真机复验 |
 | 导出制造文件 | `export_file` 12 种文件回传 | ⚠️ 已实现，待真机复验 |
 | 下单只开页 | `order_open` 只回下单页 URL，永不付款 | ⚠️ 已实现，待真机复验 |
+| 写工程工具（原理图放件/连线/改/删、PCB 放件/布线/过孔/铺铜/焊盘/丝印/改/删、保存/同步/改名/自动布线） | mock 59 项（写开关关拒绝、开成功）+ 真机测试工程验证 | ⚠️ mock 通过，真机验证中 |
+| 库搜索 library_search | mock + 真机搜器件 | ⚠️ mock 通过，真机验证中 |
 | 自托管一键部署 | Docker Compose / python 直起 + mock 配对 | ✅ python 路径通过，Docker 待验 |
 | 多窗口 session | 桌面客户端专属 | ❌ 明确差距，见对照表 |
 

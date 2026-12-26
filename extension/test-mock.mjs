@@ -91,8 +91,8 @@ const check = (name, fn) => { fn(); passed++; console.log(`ok - ${name}`); };
 	const r = await TOOLS.doctor({}, ro);
 	check('doctor', () => {
 		assert.equal(r.ok, true);
-		assert.equal(r.plugin.version, '0.2.1');
-		assert.equal(PLUGIN_VERSION, '0.2.1');
+		assert.equal(r.plugin.version, '0.3.0');
+		assert.equal(PLUGIN_VERSION, '0.3.0');
 		assert.equal(r.eda.version, '3.2.0');
 		assert.equal(r.eda.platform, 'web');
 		assert.equal(r.eda.mode, 'online');
@@ -232,6 +232,82 @@ for (const [name, code] of [
 	check('order_open smt defaults to sch on schematic page', () => { assert.equal(r3.ok, true); assert.equal(r3.source, 'sch'); });
 	currentDocType = 3;
 	check('place*Order never called', () => assert.ok(!calls.some(([n]) => n.startsWith('place'))));
+}
+
+
+// v0.3.0 写工程工具：mock 补齐命名空间后测门控与成功路径
+{
+	const prim = id => ({ getState_PrimitiveId: () => id, getState_PrimitiveType: () => 'part', getState_Designator: () => 'R1', getState_X: () => 0, getState_Y: () => 0 });
+	Object.assign(globalThis.eda, {
+		lib_Device: { search: rec('libDeviceSearch', () => [{ uuid: 'dev-1', libraryUuid: 'lib-1', name: '10k 0603' }]) },
+		lib_Footprint: { search: rec('libFootprintSearch', () => [{ uuid: 'fp-1', libraryUuid: 'lib-1', name: 'R0603' }]) },
+		lib_Symbol: { search: rec('libSymbolSearch', () => []) },
+		sch_PrimitiveComponent: { create: rec('schCreate', () => prim('sch-c1')), createNetFlag: rec('schNetFlag', () => prim('sch-nf1')), modify: rec('schModify', () => prim('sch-c1')), delete: rec('schDelete', () => true) },
+		sch_PrimitiveWire: { create: rec('schWire', () => prim('sch-w1')), modify: rec('schWireModify', () => prim('sch-w1')), delete: rec('schWireDelete', () => true) },
+		sch_PrimitiveText: { create: rec('schText', () => prim('sch-t1')) },
+		sch_Document: { save: rec('schSave', () => true), importChanges: rec('schImport', () => true) },
+		pcb_PrimitiveComponent: { create: rec('pcbCreate', () => prim('pcb-c1')), modify: rec('pcbModify', () => prim('pcb-c1')), delete: rec('pcbDelete', () => true) },
+		pcb_PrimitiveLine: { create: rec('pcbLine', () => prim('pcb-l1')), delete: rec('pcbLineDelete', () => true), modify: rec('pcbLineModify', () => prim('pcb-l1')) },
+		pcb_PrimitiveVia: { create: rec('pcbVia', () => prim('pcb-v1')) },
+		pcb_PrimitivePour: { create: rec('pcbPour', () => prim('pcb-p1')), rebuildCopperRegions: rec('pcbRebuild', () => [prim('pcb-pd1')]), rebuildAllCopperRegions: rec('pcbRebuildAll', () => []) },
+		pcb_PrimitivePad: { create: rec('pcbPad', () => prim('pcb-pad1')) },
+		pcb_PrimitiveString: { create: rec('pcbString', () => prim('pcb-s1')) },
+		pcb_MathPolygon: { createPolygon: () => ({}) },
+		pcb_Document: { save: rec('pcbSave', () => true), importChanges: rec('pcbImport', () => true), autoRouting: rec('pcbAutoRoute', () => ({ done: true })) },
+	});
+	globalThis.eda.dmt_Project.modifyProjectFriendlyName = rec('projRename', () => true);
+	globalThis.eda.dmt_Pcb = { modifyPcbName: rec('pcbRename', () => true) };
+
+	const s = await TOOLS.library_search({ kind: 'device', key: '10k' }, ro);
+	check('library_search readonly ok', () => { assert.equal(s.ok, true); assert.equal(s.items[0].uuid, 'dev-1'); });
+
+	currentDocType = 1;
+	const rej = await TOOLS.sch_place_component({ searchKey: '10k', x: 100, y: 100 }, ro);
+	check('sch_place readonly reject', () => assert.equal(rej.ok, false));
+	const placed = await TOOLS.sch_place_component({ searchKey: '10k', x: 100, y: 100, designator: 'R9', value: '10k' }, rw);
+	check('sch_place write', () => { assert.equal(placed.ok, true); assert.equal(placed.component.primitiveId, 'sch-c1'); });
+	const nf = await TOOLS.sch_place_component({ kind: 'net_flag', identification: 'Ground', net: 'GND', x: 0, y: 0 }, rw);
+	check('sch net_flag', () => assert.equal(nf.ok, true));
+	const wire = await TOOLS.sch_wire({ points: [[0, 0], [100, 0], [100, 100]], net: 'NET1' }, rw);
+	check('sch_wire', () => assert.equal(wire.ok, true));
+	const txt = await TOOLS.sch_text({ x: 0, y: 0, content: 'hello' }, rw);
+	check('sch_text', () => assert.equal(txt.ok, true));
+	const mod = await TOOLS.sch_modify({ kind: 'component', primitiveId: 'sch-c1', property: { x: 200 } }, rw);
+	check('sch_modify', () => assert.equal(mod.ok, true));
+	const del = await TOOLS.sch_delete({ kind: 'wire', primitiveIds: ['sch-w1'] }, rw);
+	check('sch_delete', () => assert.equal(del.ok, true));
+	const wrongDoc = await TOOLS.pcb_track({ points: [[0, 0], [100, 0]] }, rw);
+	check('pcb_track wrong doc friendly', () => assert.equal(wrongDoc.ok, false));
+
+	currentDocType = 3;
+	const pc = await TOOLS.pcb_place_component({ searchKey: 'R0603', x: 500, y: 500 }, rw);
+	check('pcb_place write', () => assert.equal(pc.ok, true));
+	const tr = await TOOLS.pcb_track({ points: [[0, 0], [500, 0], [500, 500]], net: 'GND', layer: 'top', lineWidth: 10 }, rw);
+	check('pcb_track 2 segments', () => { assert.equal(tr.ok, true); assert.equal(tr.segments.length, 2); });
+	const via = await TOOLS.pcb_via({ net: 'GND', x: 500, y: 500 }, rw);
+	check('pcb_via', () => assert.equal(via.ok, true));
+	const pour = await TOOLS.pcb_pour({ points: [[0, 0], [1000, 0], [1000, 1000], [0, 1000]], net: 'GND' }, rw);
+	check('pcb_pour+rebuild', () => { assert.equal(pour.ok, true); assert.equal(pour.rebuilt, 1); });
+	const pad = await TOOLS.pcb_pad({ x: 0, y: 0, net: 'GND' }, rw);
+	check('pcb_pad', () => assert.equal(pad.ok, true));
+	const pt = await TOOLS.pcb_text({ text: 'Pi', x: 0, y: 0 }, rw);
+	check('pcb_text', () => assert.equal(pt.ok, true));
+	const pm = await TOOLS.pcb_modify({ kind: 'component', primitiveId: 'pcb-c1', property: { rotation: 90 } }, rw);
+	check('pcb_modify', () => assert.equal(pm.ok, true));
+	const pd = await TOOLS.pcb_delete({ kind: 'line', primitiveId: 'pcb-l1' }, rw);
+	check('pcb_delete', () => assert.equal(pd.ok, true));
+	const save = await TOOLS.document_save({ scope: 'both' }, rw);
+	check('document_save', () => { assert.equal(save.sch, true); assert.equal(save.pcb, true); });
+	const saveRej = await TOOLS.document_save({}, ro);
+	check('document_save readonly reject', () => assert.equal(saveRej.ok, false));
+	const imp = await TOOLS.import_changes({ target: 'pcb' }, rw);
+	check('import_changes', () => assert.equal(imp.ok, true));
+	const pr = await TOOLS.project_modify({ name: 'Renamed' }, rw);
+	check('project_modify', () => assert.equal(pr.ok, true));
+	const dr = await TOOLS.document_rename({ kind: 'pcb', uuid: 'doc-pcb', name: 'PCB2' }, rw);
+	check('document_rename', () => assert.equal(dr.ok, true));
+	const ar = await TOOLS.auto_route({ target: 'pcb', mode: 'route' }, rw);
+	check('auto_route', () => assert.equal(ar.ok, true));
 }
 
 console.log(`\nall ${passed} mock checks passed`);

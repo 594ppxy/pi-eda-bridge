@@ -3,7 +3,7 @@
 > 让云端 AI 直接操控你本地的嘉立创 EDA 专业版——本地零安装 Node、不用开端口。
 > Let cloud AI drive your local EasyEDA Pro (JLCEDA) over MCP — no local Node, no open ports.
 
-**状态 / Status：v0.2.1，托管版内测中，自托管版可直接部署使用。**
+**状态 / Status：v0.3.0，托管版内测中，自托管版可直接部署使用。**
 
 本项目参加嘉立创EDA AI生态热身赛（工具生态赛道）。#嘉立创EDA AI生态热身赛
 
@@ -68,6 +68,19 @@ Existing EasyEDA MCP bridges are local-only (stdio + `ws://127.0.0.1`), so the A
 | `document_create` | 新建原理图/PCB/面板等文档（写操作，需写开关） |
 | `document_open` | 按 UUID 打开已有文档 |
 | `export_file` | 导出 Gerber/BOM/网表等制造/设计文件并回传内容 |
+| `library_search` | 库搜索器件/封装/符号（只读，拿 uuid 供放置） |
+| `sch_place_component` | 原理图放器件/网络标志/网络端口/跨页连接符（写，需写开关） |
+| `sch_wire` / `sch_text` | 原理图连线 / 放文本（写，需写开关） |
+| `sch_modify` / `sch_delete` | 原理图图元改属性/位置 / 删除（写，需写开关） |
+| `pcb_place_component` | PCB 放封装/器件（写，需写开关） |
+| `pcb_track` / `pcb_via` | PCB 布线（折线多段）/ 放过孔（写，需写开关） |
+| `pcb_pour` / `pcb_rebuild_pour` | PCB 铺铜并重建 / 重建铺铜（写，需写开关） |
+| `pcb_pad` / `pcb_text` | PCB 放焊盘 / 丝印文本（写，需写开关） |
+| `pcb_modify` / `pcb_delete` | PCB 图元改属性/位置 / 删除（写，需写开关） |
+| `document_save` | 保存原理图/PCB（写，需写开关） |
+| `import_changes` | 原理图↔PCB 同步（更新 PCB / 反向）（写，需写开关） |
+| `project_modify` / `document_rename` | 工程改名改描述 / 文档改名（写，需写开关） |
+| `auto_route` | 官方自动布线/自动布局（PCB/原理图）（写，需写开关） |
 | `order_open` | 只打开下单页——**永不自动下单/付款**，人工核对提交 |
 
 中继本地工具（插件离线也能用，对齐官方 `doc` / `--help` / `--search`）：
@@ -90,7 +103,7 @@ Existing EasyEDA MCP bridges are local-only (stdio + `ws://127.0.0.1`), so the A
 ### A. Pi 托管版 / Hosted
 
 1. 在 [Pi 站](https://ppx945.cc.cd) 登录（GitHub 或邮箱验证码），到账号页生成**配对码**（10 分钟有效，一次性）。
-2. 嘉立创 EDA 专业版 → 高级 → 扩展管理器 → 导入 `pi-eda-bridge_v0.2.1.eext`，开启「允许外部交互」。
+2. 嘉立创 EDA 专业版 → 高级 → 扩展管理器 → 导入 `pi-eda-bridge_v0.3.0.eext`，开启「允许外部交互」。
 3. 菜单「Pi 云端桥接」填入配对码（服务器默认 `wss://ppx945.cc.cd/eda-ws`），连接成功即绑定。之后自动重连。
 4. 回 Pi 账号页生成 **MCP 令牌**（只显示一次），填进 AI 客户端（见下）。
 
@@ -197,7 +210,7 @@ examples/    三个可运行测试案例（mock 配对 / doc_api / 真机 invoke
 
 ```bash
 cd extension && npm install && npm run build
-# 产物 build/dist/pi-eda-bridge_v0.2.1.eext
+# 产物 build/dist/pi-eda-bridge_v0.3.0.eext
 ```
 
 ## 路线图 / Roadmap

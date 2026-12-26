@@ -21,7 +21,7 @@ Protocol (agreed with the plugin):
   plugin -> {"type":"hello","code":"XXXX-XXXX","client":{...},
              "account":{"username","nickname","avatar","uuid"}}
          or {"type":"hello","device_token":"...","client":{...},"account":{...}}
-  Binding rules (v0.2.1): hello must carry a signed-in JLCEDA account
+  Binding rules (v0.3.0): hello must carry a signed-in JLCEDA account
   (uuid preferred, username fallback; only hashes are stored). Each
   JLCEDA account binds to exactly one Pi account; pairing/connecting it
   to another Pi account is rejected. MCP tools/call requires the Pi
@@ -54,7 +54,7 @@ DB_PATH = os.environ.get("EDA_DB_PATH", "data/auth.db")
 # their account page, self-hosted defaults to the relay root page.
 ACCOUNT_URL = os.environ.get("EDA_ACCOUNT_URL", "/")
 PAIR_CODE_TTL = 600          # 10 minutes, one-time
-VERSION = "0.2.1"
+VERSION = "0.3.0"
 RPC_TIMEOUT = 30             # seconds (default; see _tool_timeout)
 HELLO_TIMEOUT = 15           # seconds to send hello after upgrade
 IDLE_LIMIT = 90              # seconds without any frame -> drop
@@ -171,6 +171,143 @@ TOOLS = [
                   "description": "Order page kind (optional, default pcb)."},
          "source": {"type": "string", "enum": ["pcb", "sch"],
                     "description": "Source document (optional)."}}}},
+    # --- write tools (v0.3.0; plugin write switch must be ON, default off) ---
+    {"name": "library_search",
+     "description": "Read-only: search the EasyEDA library for devices/footprints/symbols by keyword "
+                    "(e.g. '10k 0603', 'STM32', LCSC id). Returns uuid+libraryUuid for placement tools.",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["device", "footprint", "symbol"], "description": "Default device."},
+         "key": {"type": "string", "description": "Search keyword."},
+         "libraryUuid": {"type": "string", "description": "Limit to a library (optional)."},
+         "limit": {"type": "integer", "description": "Max results, default 20, cap 50."}},
+         "required": ["key"]}},
+    {"name": "sch_place_component",
+     "description": "WRITE (plugin write switch): place a component / net flag / net port / off-page "
+                    "connector / short-circuit flag on the current schematic page. Give uuid+libraryUuid "
+                    "from library_search, or searchKey to auto-pick the first library hit. "
+                    "Coordinates in schematic units. Optional designator/value applied after placement.",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["component", "symbol", "net_flag", "net_port", "off_page", "short_circuit"], "description": "Default component."},
+         "uuid": {"type": "string"}, "libraryUuid": {"type": "string"},
+         "searchKey": {"type": "string", "description": "Library keyword; first hit is placed."},
+         "x": {"type": "number"}, "y": {"type": "number"},
+         "rotation": {"type": "number"}, "mirror": {"type": "boolean"},
+         "designator": {"type": "string"}, "value": {"type": "string"},
+         "net": {"type": "string", "description": "Net name for net_flag/net_port/off_page."},
+         "identification": {"type": "string", "enum": ["Power", "Ground", "AnalogGround", "ProtectGround"]},
+         "direction": {"type": "string", "enum": ["IN", "OUT", "BI"]},
+         "subPartName": {"type": "string"},
+         "addIntoBom": {"type": "boolean"}, "addIntoPcb": {"type": "boolean"}}}},
+    {"name": "sch_wire",
+     "description": "WRITE (plugin write switch): draw a wire polyline on the current schematic page, optional net name.",
+     "inputSchema": {"type": "object", "properties": {
+         "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}, "description": "[[x,y],...] at least 2 points."},
+         "net": {"type": "string"}, "lineWidth": {"type": "number"}}, "required": ["points"]}},
+    {"name": "sch_text",
+     "description": "WRITE (plugin write switch): place text on the current schematic page.",
+     "inputSchema": {"type": "object", "properties": {
+         "x": {"type": "number"}, "y": {"type": "number"}, "content": {"type": "string"},
+         "rotation": {"type": "number"}}, "required": ["content"]}},
+    {"name": "sch_modify",
+     "description": "WRITE (plugin write switch): modify a schematic primitive (component/wire/text/bus/...) "
+                    "by primitiveId; property fields per official ModifyOptions (doc_api), e.g. "
+                    "{x,y,rotation,designator,otherProperty:{Value:'10k'}}.",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["component", "wire", "text", "bus", "rectangle", "circle", "polygon", "arc", "pin"]},
+         "primitiveId": {"type": "string"}, "property": {"type": "object"}},
+         "required": ["primitiveId", "property"]}},
+    {"name": "sch_delete",
+     "description": "WRITE (plugin write switch): delete schematic primitive(s) by primitiveId(s).",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["component", "wire", "text", "bus", "rectangle", "circle", "polygon", "arc", "pin"]},
+         "primitiveId": {"type": "string"},
+         "primitiveIds": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "pcb_place_component",
+     "description": "WRITE (plugin write switch): place a footprint/device on the current PCB. "
+                    "uuid+libraryUuid from library_search (kind=footprint) or searchKey auto-pick. "
+                    "layer: 1=top, 2=bottom (or 'top'/'bottom'); coordinates in mil.",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["footprint", "device"]},
+         "uuid": {"type": "string"}, "libraryUuid": {"type": "string"},
+         "searchKey": {"type": "string"},
+         "layer": {"type": ["number", "string"]},
+         "x": {"type": "number"}, "y": {"type": "number"}, "rotation": {"type": "number"},
+         "designator": {"type": "string"}}}},
+    {"name": "pcb_track",
+     "description": "WRITE (plugin write switch): route track segment(s) on the current PCB from a "
+                    "points polyline (mil). net, layer (1=top,2=bottom,15+=inner), lineWidth in mil.",
+     "inputSchema": {"type": "object", "properties": {
+         "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+         "net": {"type": "string"}, "layer": {"type": ["number", "string"]},
+         "lineWidth": {"type": "number"},
+         "startX": {"type": "number"}, "startY": {"type": "number"},
+         "endX": {"type": "number"}, "endY": {"type": "number"}}}},
+    {"name": "pcb_via",
+     "description": "WRITE (plugin write switch): place a via on the current PCB (mil; defaults hole 12 / diameter 24).",
+     "inputSchema": {"type": "object", "properties": {
+         "net": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"},
+         "holeDiameter": {"type": "number"}, "diameter": {"type": "number"}}}},
+    {"name": "pcb_pour",
+     "description": "WRITE (plugin write switch): create a copper pour polygon on the current PCB and rebuild it. "
+                    "points polygon in mil, net + layer (1=top, 2=bottom).",
+     "inputSchema": {"type": "object", "properties": {
+         "points": {"type": "array", "items": {"type": "array", "items": {"type": "number"}}},
+         "net": {"type": "string"}, "layer": {"type": ["number", "string"]},
+         "pourName": {"type": "string"}, "lineWidth": {"type": "number"}}, "required": ["points"]}},
+    {"name": "pcb_pad",
+     "description": "WRITE (plugin write switch): place a free pad on the current PCB (mil).",
+     "inputSchema": {"type": "object", "properties": {
+         "layer": {"type": ["number", "string"]}, "padNumber": {"type": "string"},
+         "x": {"type": "number"}, "y": {"type": "number"}, "rotation": {"type": "number"},
+         "net": {"type": "string"}}}},
+    {"name": "pcb_text",
+     "description": "WRITE (plugin write switch): place silkscreen text on the current PCB (mil; layer 3=top silk default).",
+     "inputSchema": {"type": "object", "properties": {
+         "text": {"type": "string"}, "x": {"type": "number"}, "y": {"type": "number"},
+         "layer": {"type": ["number", "string"]}, "fontSize": {"type": "number"},
+         "lineWidth": {"type": "number"}, "rotation": {"type": "number"}}, "required": ["text"]}},
+    {"name": "pcb_modify",
+     "description": "WRITE (plugin write switch): modify a PCB primitive (component/line/arc/via/pour/pad/string/...) "
+                    "by primitiveId; property per official ModifyOptions (doc_api), e.g. {x,y,rotation,designator,net,layer,lineWidth}.",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["component", "line", "arc", "via", "pour", "pad", "string", "fill", "region", "polyline"]},
+         "primitiveId": {"type": "string"}, "property": {"type": "object"}},
+         "required": ["primitiveId", "property"]}},
+    {"name": "pcb_delete",
+     "description": "WRITE (plugin write switch): delete PCB primitive(s) by primitiveId(s).",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["component", "line", "arc", "via", "pour", "pad", "string", "fill", "region", "polyline"]},
+         "primitiveId": {"type": "string"},
+         "primitiveIds": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "pcb_rebuild_pour",
+     "description": "WRITE (plugin write switch): rebuild copper pours (given primitiveIds or all).",
+     "inputSchema": {"type": "object", "properties": {
+         "primitiveIds": {"type": "array", "items": {"type": "string"}}}}},
+    {"name": "document_save",
+     "description": "WRITE (plugin write switch): save schematic and/or PCB document. scope sch|pcb|both (default both).",
+     "inputSchema": {"type": "object", "properties": {
+         "scope": {"type": "string", "enum": ["sch", "pcb", "both"]}}}},
+    {"name": "import_changes",
+     "description": "WRITE (plugin write switch): sync schematic<->PCB (target=pcb updates PCB from schematic; target=sch reverse).",
+     "inputSchema": {"type": "object", "properties": {
+         "target": {"type": "string", "enum": ["pcb", "sch"]}, "uuid": {"type": "string"}}}},
+    {"name": "project_modify",
+     "description": "WRITE (plugin write switch): rename current/given project or change its description.",
+     "inputSchema": {"type": "object", "properties": {
+         "projectUuid": {"type": "string"}, "name": {"type": "string"}, "description": {"type": "string"}}}},
+    {"name": "document_rename",
+     "description": "WRITE (plugin write switch): rename schematic / schematic page / PCB / board by uuid (board: uuid=old board name).",
+     "inputSchema": {"type": "object", "properties": {
+         "kind": {"type": "string", "enum": ["schematic", "schematic_page", "pcb", "board"]},
+         "uuid": {"type": "string"}, "name": {"type": "string"}},
+         "required": ["kind", "uuid", "name"]}},
+    {"name": "auto_route",
+     "description": "WRITE (plugin write switch): run official auto-routing / auto-layout on PCB or schematic. "
+                    "target pcb|sch, mode route|layout, props per doc_api.",
+     "inputSchema": {"type": "object", "properties": {
+         "target": {"type": "string", "enum": ["pcb", "sch"]},
+         "mode": {"type": "string", "enum": ["route", "layout"]},
+         "props": {"type": "object"}}}},
     # --- relay-local tools (plugin offline OK; official `doc` / `--help` / `--search`) ---
     {"name": "doc_api",
      "description": "Relay-local (works offline): query the official eda.* API reference index "
@@ -661,7 +798,7 @@ def _binding_precheck(email, account):
 def _ensure_binding(email, account):
     """Create/refresh the binding for (email, JLCEDA account).
     Returns (binding_id, error). Existing connections from before
-    v0.2.1 are migrated here on their next hello."""
+    v0.3.0 are migrated here on their next hello."""
     err = _binding_precheck(email, account)
     if err:
         return None, err

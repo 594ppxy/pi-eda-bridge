@@ -10,7 +10,7 @@
  * 工具自身的拒绝/友好错误以 { ok: false, error, hint } 结构化返回。
  */
 
-export const PLUGIN_VERSION = '0.2.1';
+export const PLUGIN_VERSION = '0.3.0';
 
 export type ToolArgs = Record<string, any>;
 
@@ -1207,6 +1207,544 @@ async function orderOpen(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promis
 	};
 }
 
+
+/* ------------------------------------------------------------------ */
+/* 写工程工具（v0.3.0）：原理图/PCB 图元增删改、库搜索、保存同步      */
+/* 全部写工具经 requireWrite 门控（写开关默认关）；library_search 只读 */
+/* ------------------------------------------------------------------ */
+
+function numArg(args: ToolArgs, key: string, def?: number): number | undefined {
+	const v = args?.[key];
+	return typeof v === 'number' && Number.isFinite(v) ? v : def;
+}
+
+function pointsArg(args: ToolArgs): Array<[number, number]> | null {
+	const raw = args?.points ?? args?.line;
+	if (!Array.isArray(raw) || raw.length < 2)
+		return null;
+	const pts: Array<[number, number]> = [];
+	for (const p of raw) {
+		if (Array.isArray(p) && typeof p[0] === 'number' && typeof p[1] === 'number')
+			pts.push([p[0], p[1]]);
+		else if (p && typeof p.x === 'number' && typeof p.y === 'number')
+			pts.push([p.x, p.y]);
+		else
+			return null;
+	}
+	return pts;
+}
+
+function primSummary(p: any): any {
+	if (!p || typeof p !== 'object')
+		return p ?? null;
+	return compact({
+		primitiveId: pick(() => p.getState_PrimitiveId()),
+		primitiveType: pick(() => p.getState_PrimitiveType()),
+		designator: pick(() => p.getState_Designator()),
+		name: pick(() => p.getState_Name()),
+		net: pick(() => p.getState_Net()),
+		layer: pick(() => p.getState_Layer()),
+		x: pick(() => p.getState_X()),
+		y: pick(() => p.getState_Y()),
+		rotation: pick(() => p.getState_Rotation()),
+	});
+}
+
+const LAYER_ALIASES: Record<string, number> = {
+	top: 1, bottom: 2, top_silkscreen: 3, bottom_silkscreen: 4,
+	top_solder_mask: 5, bottom_solder_mask: 6, board_outline: 11, multi: 12, document: 13,
+	inner1: 15, inner2: 16, inner3: 17, inner4: 18, inner5: 19, inner6: 20,
+};
+
+function layerArg(args: ToolArgs, def = 1): number {
+	const v = args?.layer;
+	if (typeof v === 'number' && Number.isFinite(v))
+		return v;
+	if (typeof v === 'string') {
+		const k = v.toLowerCase().replace(/[\s-]/g, '_');
+		if (LAYER_ALIASES[k] !== undefined)
+			return LAYER_ALIASES[k];
+		const n = Number(v);
+		if (Number.isFinite(n))
+			return n;
+	}
+	return def;
+}
+
+async function requireDocType(want: number, label: string): Promise<any | null> {
+	const doc = await currentDoc();
+	if (doc.documentType !== undefined && doc.documentType !== want)
+		return { ...wrongDoc(doc, want === DOC_TYPE_PCB ? 'isPcb' : 'isSchematic', `当前文档不是${label}，请先用 session_list 找 uuid 再 document_open 打开${label}`), ok: false };
+	return null;
+}
+
+async function librarySearch(args: ToolArgs): Promise<any> {
+	const kind = strArg(args, 'kind') ?? 'device';
+	const key = strArg(args, 'key') ?? strArg(args, 'keyword');
+	if (!key)
+		return fail('library_search 缺少 key（搜索关键词，如 10k / STM32 / C25804）。');
+	const limit = Math.min(Math.max(Math.floor(numArg(args, 'limit', 20)!), 1), 50);
+	const ns = kind === 'footprint' ? eda.lib_Footprint : kind === 'symbol' ? eda.lib_Symbol : eda.lib_Device;
+	const r = await tryAsync(() => (ns as any).search(key, strArg(args, 'libraryUuid'), undefined, undefined, limit, 1));
+	if ('error' in r)
+		return fail(`库搜索失败：${r.error}`, '换个关键词试试，或用 doc_api 查 lib_Device.search 签名。', { kind, key });
+	const items = (Array.isArray(r.value) ? r.value : []).slice(0, limit).map((it: any) => compact({
+		uuid: pick(() => it.uuid),
+		libraryUuid: pick(() => it.libraryUuid),
+		name: pick(() => it.name),
+		footprintName: pick(() => it.footprintName ?? it.footprint?.name),
+		symbolName: pick(() => it.symbolName ?? it.symbol?.name),
+		manufacturer: pick(() => it.manufacturer),
+		manufacturerId: pick(() => it.manufacturerId),
+		supplierId: pick(() => it.supplierId),
+		description: pick(() => it.description),
+	}));
+	return { ok: true, kind, key, count: items.length, items, hint: '把 uuid+libraryUuid 传给 sch_place_component / pcb_place_component 放置，或传 searchKey 让放置工具自动搜第一个。' };
+}
+
+/** 解析要放的库器件：给了 uuid 直接用 ref；给了 searchKey 搜第一个 */
+async function resolveLibraryItem(args: ToolArgs, kind: 'device' | 'footprint' | 'symbol'): Promise<{ item: any } | { error: any }> {
+	const uuid = strArg(args, 'uuid') ?? strArg(args, 'deviceUuid') ?? strArg(args, 'footprintUuid') ?? strArg(args, 'symbolUuid');
+	const libraryUuid = strArg(args, 'libraryUuid');
+	if (uuid)
+		return { item: compact({ uuid, libraryUuid }) };
+	const searchKey = strArg(args, 'searchKey') ?? strArg(args, 'key');
+	if (!searchKey)
+		return { error: fail('缺少器件标识：传 uuid(+libraryUuid)，或 searchKey 让工具先库搜索。', '先用 library_search 找器件。') };
+	const found = await librarySearch({ kind, key: searchKey, limit: 5, libraryUuid });
+	if (!found.ok || !found.items?.length)
+		return { error: fail(`库搜索「${searchKey}」无结果，无法放置。`, '换关键词或先 library_search 确认。', { searchKey }) };
+	const first = found.items[0];
+	return { item: compact({ uuid: first.uuid, libraryUuid: first.libraryUuid }) };
+}
+
+async function schPlaceComponent(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '原理图放器件');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_SCHEMATIC_PAGE, '原理图页');
+	if (wrong)
+		return wrong;
+	const x = numArg(args, 'x', 0)!;
+	const y = numArg(args, 'y', 0)!;
+	const rotation = numArg(args, 'rotation', 0)!;
+	const mirror = !!args?.mirror;
+	const kind = strArg(args, 'kind') ?? 'component';
+	let created: { value: any } | { error: string };
+	if (kind === 'net_flag' || kind === 'netflag') {
+		const identification = strArg(args, 'identification') ?? 'Power';
+		const net = strArg(args, 'net');
+		if (!net)
+			return fail('sch_place_component net_flag 需要 net（网络名，如 VCC/GND）。');
+		created = await tryAsync(() => eda.sch_PrimitiveComponent.createNetFlag(identification as any, net, x, y, rotation, mirror));
+	}
+	else if (kind === 'net_port' || kind === 'off_page') {
+		const direction = strArg(args, 'direction') ?? 'BI';
+		const net = strArg(args, 'net');
+		if (!net)
+			return fail('sch_place_component net_port 需要 net（网络名）。');
+		created = await tryAsync(() => kind === 'off_page'
+			? eda.sch_PrimitiveComponent.createOffPageConnector(direction as any, net, x, y, rotation, mirror)
+			: eda.sch_PrimitiveComponent.createNetPort(direction as any, net, x, y, rotation, mirror));
+	}
+	else if (kind === 'short_circuit') {
+		created = await tryAsync(() => eda.sch_PrimitiveComponent.createShortCircuitFlag(x, y, rotation, mirror));
+	}
+	else {
+		const resolved = await resolveLibraryItem(args, kind === 'symbol' ? 'symbol' : 'device');
+		if ('error' in resolved)
+			return resolved.error;
+		created = await tryAsync(() => eda.sch_PrimitiveComponent.create(
+			resolved.item, x, y, strArg(args, 'subPartName'), rotation, mirror,
+			args?.addIntoBom !== false, args?.addIntoPcb !== false,
+		));
+	}
+	if ('error' in created)
+		return fail(`原理图放器件失败：${created.error}`, '确认当前打开原理图页、器件 uuid 有效（library_search 核对）。', { kind });
+	if (!created.value)
+		return fail('原理图放器件未成功（API 返回空）。', '确认当前打开原理图页、器件 uuid 有效。', { kind });
+	let comp: any = created.value;
+	const warnings: string[] = [];
+	const designator = strArg(args, 'designator');
+	const value = args?.value !== undefined ? String(args.value) : undefined;
+	if (designator || value) {
+		const prop: Record<string, any> = {};
+		if (designator)
+			prop.designator = designator;
+		if (value)
+			prop.otherProperty = { Value: value };
+		const mod = await tryAsync(() => eda.sch_PrimitiveComponent.modify(comp.getState_PrimitiveId(), prop as any));
+		if ('value' in mod && mod.value)
+			comp = mod.value;
+		else
+			warnings.push('器件已放，但改位号/值未成功，可用 sch_modify 再改');
+	}
+	return compact({ ok: true, kind, component: primSummary(comp), warnings: warnings.length ? warnings : undefined });
+}
+
+async function schWire(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '原理图连线');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_SCHEMATIC_PAGE, '原理图页');
+	if (wrong)
+		return wrong;
+	const pts = pointsArg(args);
+	if (!pts)
+		return fail('sch_wire 需要 points：[[x,y],[x,y],...] 至少两点（原理图坐标单位 10mil 网格常用）。');
+	const line = pts.flat();
+	const r = await tryAsync(() => eda.sch_PrimitiveWire.create(line, strArg(args, 'net'), undefined, numArg(args, 'lineWidth') ?? null, null));
+	if ('error' in r)
+		return fail(`原理图连线失败：${r.error}`);
+	if (!r.value)
+		return fail('原理图连线未成功（API 返回空）。');
+	return { ok: true, wire: primSummary(r.value), net: strArg(args, 'net'), points: pts };
+}
+
+async function schText(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '原理图放文本');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_SCHEMATIC_PAGE, '原理图页');
+	if (wrong)
+		return wrong;
+	const content = strArg(args, 'content') ?? strArg(args, 'text');
+	if (!content)
+		return fail('sch_text 缺少 content。');
+	const r = await tryAsync(() => eda.sch_PrimitiveText.create(numArg(args, 'x', 0)!, numArg(args, 'y', 0)!, content, numArg(args, 'rotation', 0)!));
+	if ('error' in r)
+		return fail(`原理图放文本失败：${r.error}`);
+	if (!r.value)
+		return fail('原理图放文本未成功（API 返回空）。');
+	return { ok: true, text: primSummary(r.value), content };
+}
+
+const SCH_KINDS: Record<string, () => any> = {
+	component: () => eda.sch_PrimitiveComponent,
+	wire: () => eda.sch_PrimitiveWire,
+	text: () => eda.sch_PrimitiveText,
+	bus: () => eda.sch_PrimitiveBus,
+	rectangle: () => eda.sch_PrimitiveRectangle,
+	circle: () => eda.sch_PrimitiveCircle,
+	polygon: () => eda.sch_PrimitivePolygon,
+	arc: () => eda.sch_PrimitiveArc,
+	pin: () => eda.sch_PrimitivePin,
+};
+
+const PCB_KINDS: Record<string, () => any> = {
+	component: () => eda.pcb_PrimitiveComponent,
+	line: () => eda.pcb_PrimitiveLine,
+	arc: () => eda.pcb_PrimitiveArc,
+	via: () => eda.pcb_PrimitiveVia,
+	pour: () => eda.pcb_PrimitivePour,
+	pad: () => eda.pcb_PrimitivePad,
+	string: () => eda.pcb_PrimitiveString,
+	fill: () => eda.pcb_PrimitiveFill,
+	region: () => eda.pcb_PrimitiveRegion,
+	polyline: () => eda.pcb_PrimitivePolyline,
+};
+
+async function primitiveModify(args: ToolArgs, ctx: ToolContext, side: 'sch' | 'pcb'): Promise<any> {
+	const denied = requireWrite(ctx, side === 'sch' ? '原理图改图元' : 'PCB 改图元');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(side === 'sch' ? DOC_TYPE_SCHEMATIC_PAGE : DOC_TYPE_PCB, side === 'sch' ? '原理图页' : 'PCB');
+	if (wrong)
+		return wrong;
+	const kind = strArg(args, 'kind') ?? 'component';
+	const ns = (side === 'sch' ? SCH_KINDS : PCB_KINDS)[kind]?.();
+	if (!ns)
+		return fail(`${side}_modify kind 不合法：${kind}。`, `kind 须为 ${Object.keys(side === 'sch' ? SCH_KINDS : PCB_KINDS).join(' | ')}。`);
+	const primitiveId = strArg(args, 'primitiveId');
+	if (!primitiveId)
+		return fail(`${side}_modify 缺少 primitiveId。`, side === 'sch' ? '先用 schematic_components 拿 primitiveId。' : '先用 pcb_info 拿 primitiveId。');
+	const property = (args?.property && typeof args.property === 'object') ? args.property : null;
+	if (!property || Object.keys(property).length === 0)
+		return fail(`${side}_modify 缺少 property 对象。`, '如 { x, y, rotation, designator, net, layer, lineWidth, otherProperty:{Value:"10k"} }，字段以 doc_api 对应 ModifyOptions 为准。');
+	const r = await tryAsync(() => ns.modify(primitiveId, property));
+	if ('error' in r)
+		return fail(`改图元失败：${r.error}`, '核对 primitiveId 与 property 字段（doc_api 查 ModifyOptions）。', { kind, primitiveId });
+	if (!r.value)
+		return fail('改图元未成功（API 返回空），primitiveId 可能不存在。', undefined, { kind, primitiveId });
+	return { ok: true, kind, primitive: primSummary(r.value) };
+}
+
+async function primitiveDelete(args: ToolArgs, ctx: ToolContext, side: 'sch' | 'pcb'): Promise<any> {
+	const denied = requireWrite(ctx, side === 'sch' ? '原理图删图元' : 'PCB 删图元');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(side === 'sch' ? DOC_TYPE_SCHEMATIC_PAGE : DOC_TYPE_PCB, side === 'sch' ? '原理图页' : 'PCB');
+	if (wrong)
+		return wrong;
+	const kind = strArg(args, 'kind') ?? 'component';
+	const ns = (side === 'sch' ? SCH_KINDS : PCB_KINDS)[kind]?.();
+	if (!ns)
+		return fail(`${side}_delete kind 不合法：${kind}。`, `kind 须为 ${Object.keys(side === 'sch' ? SCH_KINDS : PCB_KINDS).join(' | ')}。`);
+	const ids = Array.isArray(args?.primitiveIds) ? args.primitiveIds.filter((x: any) => typeof x === 'string') : (strArg(args, 'primitiveId') ? [strArg(args, 'primitiveId')] : []);
+	if (!ids.length)
+		return fail(`${side}_delete 缺少 primitiveId / primitiveIds。`);
+	const r = await tryAsync(() => ns.delete(ids));
+	if ('error' in r)
+		return fail(`删图元失败：${r.error}`, undefined, { kind, primitiveIds: ids });
+	return { ok: r.value !== false, kind, deleted: ids, result: r.value };
+}
+
+async function pcbPlaceComponent(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, 'PCB 放封装');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_PCB, 'PCB');
+	if (wrong)
+		return wrong;
+	const kind = strArg(args, 'kind') ?? 'footprint';
+	const resolved = await resolveLibraryItem(args, kind === 'device' ? 'device' : 'footprint');
+	if ('error' in resolved)
+		return resolved.error;
+	const r = await tryAsync(() => (eda.pcb_PrimitiveComponent.create as any)(
+		resolved.item, layerArg(args, 1), numArg(args, 'x', 0)!, numArg(args, 'y', 0)!, numArg(args, 'rotation', 0)!,
+	));
+	if ('error' in r)
+		return fail(`PCB 放封装失败：${r.error}`, '确认当前打开 PCB、封装 uuid 有效（library_search kind=footprint 核对）。');
+	if (!r.value)
+		return fail('PCB 放封装未成功（API 返回空）。');
+	let comp: any = r.value;
+	const designator = strArg(args, 'designator');
+	if (designator) {
+		const mod = await tryAsync(() => eda.pcb_PrimitiveComponent.modify(comp.getState_PrimitiveId(), { designator } as any));
+		if ('value' in mod && mod.value)
+			comp = mod.value;
+	}
+	return { ok: true, component: primSummary(comp) };
+}
+
+async function pcbTrack(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, 'PCB 布线');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_PCB, 'PCB');
+	if (wrong)
+		return wrong;
+	const net = strArg(args, 'net') ?? '';
+	const layer = layerArg(args, 1);
+	const width = numArg(args, 'lineWidth') ?? numArg(args, 'width');
+	let pts = pointsArg(args);
+	if (!pts && typeof args?.startX === 'number' && typeof args?.endX === 'number')
+		pts = [[args.startX, args.startY ?? 0], [args.endX, args.endY ?? 0]];
+	if (!pts)
+		return fail('pcb_track 需要 points [[x,y],...]（mil）或 startX/startY/endX/endY。');
+	const segments: any[] = [];
+	for (let i = 0; i + 1 < pts.length; i++) {
+		const [sx, sy] = pts[i];
+		const [ex, ey] = pts[i + 1];
+		const r = await tryAsync(() => eda.pcb_PrimitiveLine.create(net, layer as any, sx, sy, ex, ey, width));
+		if ('error' in r || !r.value)
+			return fail(`PCB 布线第 ${i + 1} 段失败${'error' in r ? `：${r.error}` : '（API 返回空）'}。`, '已布段见 segments，可用 pcb_delete 回滚。', { segments });
+		segments.push(primSummary(r.value));
+	}
+	return { ok: true, net, layer, lineWidth: width, segments };
+}
+
+async function pcbVia(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, 'PCB 放过孔');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_PCB, 'PCB');
+	if (wrong)
+		return wrong;
+	const r = await tryAsync(() => eda.pcb_PrimitiveVia.create(
+		strArg(args, 'net') ?? '', numArg(args, 'x', 0)!, numArg(args, 'y', 0)!,
+		numArg(args, 'holeDiameter', 12)!, numArg(args, 'diameter', 24)!,
+	));
+	if ('error' in r)
+		return fail(`PCB 放过孔失败：${r.error}`);
+	if (!r.value)
+		return fail('PCB 放过孔未成功（API 返回空）。');
+	return { ok: true, via: primSummary(r.value) };
+}
+
+async function pcbPour(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, 'PCB 铺铜');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_PCB, 'PCB');
+	if (wrong)
+		return wrong;
+	const pts = pointsArg(args);
+	if (!pts || pts.length < 3)
+		return fail('pcb_pour 需要 points 多边形至少 3 点 [[x,y],...]（mil）。');
+	const polygon = pick(() => eda.pcb_MathPolygon.createPolygon(pts.flat() as any));
+	if (!polygon)
+		return fail('铺铜多边形构造失败，请检查 points 坐标。');
+	const net = strArg(args, 'net') ?? '';
+	const layer = layerArg(args, 1);
+	const r = await tryAsync(() => (eda.pcb_PrimitivePour.create as any)(
+		net, layer, polygon, undefined, undefined, strArg(args, 'pourName'), undefined, numArg(args, 'lineWidth'),
+	));
+	if ('error' in r)
+		return fail(`PCB 铺铜失败：${r.error}`);
+	if (!r.value)
+		return fail('PCB 铺铜未成功（API 返回空）。');
+	const rebuild = await tryAsync(() => eda.pcb_PrimitivePour.rebuildCopperRegions([(r.value as any).getState_PrimitiveId()]));
+	return compact({
+		ok: true,
+		pour: primSummary(r.value),
+		net,
+		layer,
+		rebuilt: 'value' in rebuild ? (Array.isArray(rebuild.value) ? rebuild.value.length : true) : undefined,
+		rebuildNote: 'error' in rebuild ? `重建铺铜失败：${rebuild.error}，可在 EDA 里手动重建` : undefined,
+	});
+}
+
+async function pcbPad(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, 'PCB 放焊盘');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_PCB, 'PCB');
+	if (wrong)
+		return wrong;
+	const r = await tryAsync(() => (eda.pcb_PrimitivePad.create as any)(
+		layerArg(args, 12), strArg(args, 'padNumber') ?? '1', numArg(args, 'x', 0)!, numArg(args, 'y', 0)!,
+		numArg(args, 'rotation', 0)!, undefined, strArg(args, 'net'),
+	));
+	if ('error' in r)
+		return fail(`PCB 放焊盘失败：${r.error}`);
+	if (!r.value)
+		return fail('PCB 放焊盘未成功（API 返回空）。');
+	return { ok: true, pad: primSummary(r.value) };
+}
+
+async function pcbText(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, 'PCB 放丝印文本');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_PCB, 'PCB');
+	if (wrong)
+		return wrong;
+	const text = strArg(args, 'text') ?? strArg(args, 'content');
+	if (!text)
+		return fail('pcb_text 缺少 text。');
+	const r = await tryAsync(() => (eda.pcb_PrimitiveString.create as any)(
+		layerArg(args, 3), numArg(args, 'x', 0)!, numArg(args, 'y', 0)!, text,
+		strArg(args, 'fontFamily') ?? 'default', numArg(args, 'fontSize', 60)!, numArg(args, 'lineWidth', 10)!,
+		undefined, numArg(args, 'rotation', 0)!, false, 0, false, false,
+	));
+	if ('error' in r)
+		return fail(`PCB 放丝印文本失败：${r.error}`);
+	if (!r.value)
+		return fail('PCB 放丝印文本未成功（API 返回空）。');
+	return { ok: true, string: primSummary(r.value), text };
+}
+
+async function documentSave(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '保存文档');
+	if (denied)
+		return denied;
+	const scope = strArg(args, 'scope') ?? 'both';
+	const result: Record<string, any> = { ok: true, scope };
+	if (scope === 'sch' || scope === 'both' || scope === 'schematic') {
+		const r = await tryAsync(() => eda.sch_Document.save());
+		result.sch = 'value' in r ? r.value : { error: r.error, note: '原理图未打开时保存会失败' };
+	}
+	if (scope === 'pcb' || scope === 'both') {
+		const r = await tryAsync(() => eda.pcb_Document.save());
+		result.pcb = 'value' in r ? r.value : { error: r.error, note: 'PCB 未打开时保存会失败' };
+	}
+	return result;
+}
+
+async function importChanges(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '原理图/PCB 同步');
+	if (denied)
+		return denied;
+	const target = strArg(args, 'target') ?? 'pcb';
+	if (target === 'sch' || target === 'schematic') {
+		const r = await tryAsync(() => eda.sch_Document.importChanges());
+		return 'error' in r ? fail(`同步到原理图失败：${r.error}`) : { ok: r.value !== false, target: 'sch', result: r.value };
+	}
+	const r = await tryAsync(() => eda.pcb_Document.importChanges(strArg(args, 'uuid')));
+	return 'error' in r ? fail(`同步到 PCB（更新 PCB）失败：${r.error}`, '确认已打开 PCB 且原理图已保存。') : { ok: r.value !== false, target: 'pcb', result: r.value };
+}
+
+async function projectModify(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '修改工程');
+	if (denied)
+		return denied;
+	let uuid = strArg(args, 'projectUuid');
+	if (!uuid) {
+		const info = await projectInfo().catch(() => null);
+		uuid = info?.project?.uuid;
+	}
+	if (!uuid)
+		return fail('project_modify 拿不到工程 uuid，请传 projectUuid 或先打开工程。');
+	const result: Record<string, any> = { ok: true, projectUuid: uuid };
+	const name = strArg(args, 'name') ?? strArg(args, 'friendlyName');
+	if (name)
+		result.renamed = pick(() => eda.dmt_Project.modifyProjectFriendlyName(uuid!, name));
+	if (args?.description !== undefined)
+		result.descriptionUpdated = pick(() => eda.dmt_Project.modifyProjectDescription(uuid!, String(args.description)));
+	if (!name && args?.description === undefined)
+		return fail('project_modify 需要 name 或 description 至少一项。');
+	return result;
+}
+
+async function documentRename(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '文档改名');
+	if (denied)
+		return denied;
+	const kind = strArg(args, 'kind');
+	const uuid = strArg(args, 'uuid');
+	const name = strArg(args, 'name');
+	if (!kind || !uuid || !name)
+		return fail('document_rename 需要 kind（schematic|schematic_page|pcb|board）、uuid（board 时为原板名）、name。');
+	const run = kind === 'schematic'
+		? () => eda.dmt_Schematic.modifySchematicName(uuid, name)
+		: kind === 'schematic_page'
+			? () => eda.dmt_Schematic.modifySchematicPageName(uuid, name)
+			: kind === 'pcb'
+				? () => eda.dmt_Pcb.modifyPcbName(uuid, name)
+				: kind === 'board'
+					? () => eda.dmt_Board.modifyBoardName(uuid, name)
+					: null;
+	if (!run)
+		return fail(`document_rename kind 不合法：${kind}。`);
+	const r = await tryAsync(run);
+	return 'error' in r ? fail(`文档改名失败：${r.error}`) : { ok: r.value !== false, kind, uuid, name, result: r.value };
+}
+
+async function autoRoute(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '自动布线/布局');
+	if (denied)
+		return denied;
+	const target = strArg(args, 'target') ?? 'pcb';
+	const mode = strArg(args, 'mode') ?? 'route';
+	const props = (args?.props && typeof args.props === 'object') ? args.props : undefined;
+	let run: () => Promise<any>;
+	if (target === 'sch' || target === 'schematic')
+		run = () => mode === 'layout' ? eda.sch_Document.autoLayout(props) : eda.sch_Document.autoRouting(props);
+	else
+		run = () => mode === 'layout' ? eda.pcb_Document.autoLayout() : eda.pcb_Document.autoRouting(props);
+	const r = await tryAsync(run);
+	if ('error' in r)
+		return fail(`自动${mode === 'layout' ? '布局' : '布线'}失败：${r.error}`, '确认对应文档已打开；自动布线参数见 doc_api。', { target, mode });
+	return { ok: true, target, mode, result: sanitize(r.value) };
+}
+
+async function pcbRebuildPour(args: ToolArgs, ctx: ToolContext = DEFAULT_CTX): Promise<any> {
+	const denied = requireWrite(ctx, '重建铺铜');
+	if (denied)
+		return denied;
+	const wrong = await requireDocType(DOC_TYPE_PCB, 'PCB');
+	if (wrong)
+		return wrong;
+	const ids = Array.isArray(args?.primitiveIds) ? args.primitiveIds.filter((x: any) => typeof x === 'string') : undefined;
+	const r = await tryAsync(() => ids?.length
+		? eda.pcb_PrimitivePour.rebuildCopperRegions(ids)
+		: eda.pcb_PrimitivePour.rebuildAllCopperRegions());
+	if ('error' in r)
+		return fail(`重建铺铜失败：${r.error}`);
+	return { ok: true, rebuiltCount: Array.isArray(r.value) ? r.value.length : undefined };
+}
+
 export const TOOLS: Record<string, ToolFn> = {
 	ping: async () => ({ pong: true, time: Date.now() }),
 	account_info: async () => accountInfo(),
@@ -1223,4 +1761,24 @@ export const TOOLS: Record<string, ToolFn> = {
 	document_open: documentOpen,
 	export_file: exportFile,
 	order_open: orderOpen,
+	library_search: librarySearch,
+	sch_place_component: schPlaceComponent,
+	sch_wire: schWire,
+	sch_text: schText,
+	sch_modify: (args, ctx) => primitiveModify(args, ctx, 'sch'),
+	sch_delete: (args, ctx) => primitiveDelete(args, ctx, 'sch'),
+	pcb_place_component: pcbPlaceComponent,
+	pcb_track: pcbTrack,
+	pcb_via: pcbVia,
+	pcb_pour: pcbPour,
+	pcb_pad: pcbPad,
+	pcb_text: pcbText,
+	pcb_modify: (args, ctx) => primitiveModify(args, ctx, 'pcb'),
+	pcb_delete: (args, ctx) => primitiveDelete(args, ctx, 'pcb'),
+	pcb_rebuild_pour: pcbRebuildPour,
+	document_save: documentSave,
+	import_changes: importChanges,
+	project_modify: projectModify,
+	document_rename: documentRename,
+	auto_route: autoRoute,
 };
