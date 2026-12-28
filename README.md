@@ -213,6 +213,12 @@ cd extension && npm install && npm run build
 # 产物 build/dist/pi-eda-bridge_v0.3.0.eext
 ```
 
+运行中继离线测试 / Relay offline tests（无需插件与网络）：
+
+```bash
+python3 -m unittest discover -s relay/tests -v
+```
+
 ## 路线图 / Roadmap
 
 - [x] 官方 CLI 工具面对齐：doctor / invoke / session / 建工程建文档 /

@@ -43,7 +43,7 @@ curl -s -X POST http://127.0.0.1:8080/eda-mcp \
 
 ## 案例 3：真实编辑器只读 invoke（需嘉立创 EDA 专业版）
 
-安装：按主 README 导入 `pi-eda-bridge_v0.2.1.eext`、开启「允许外部交互」、
+安装：按主 README 导入 `pi-eda-bridge_v0.3.0.eext`、开启「允许外部交互」、
 填配对码连接（托管版或自托管均可），打开任意工程。
 
 ```bash
