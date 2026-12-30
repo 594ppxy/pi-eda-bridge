@@ -340,6 +340,29 @@ TOOLS = [
      "inputSchema": {"type": "object", "properties": {
          "keyword": {"type": "string", "description": "Filter keyword (optional)."}}}},
 ]
+# MCP tool annotations (all four hints, explicit booleans): read-only tools
+# never modify the project; navigation tools change editor state only;
+# additive writes create new primitives; destructive writes modify/delete/
+# overwrite existing content (incl. arbitrary-JS invoke). Write tools are
+# additionally gated by the plugin panel's allow-write switch (default off).
+_READ_ONLY = {"ping", "account_info", "project_info", "schematic_components",
+              "pcb_info", "drc_run", "doctor", "session_list", "export_file",
+              "library_search", "doc_api", "doc_format", "help_search"}
+_NAVIGATION = {"session_open", "document_open", "order_open"}
+_DESTRUCTIVE = {"invoke", "sch_modify", "sch_delete", "pcb_modify",
+                "pcb_delete", "import_changes", "project_modify",
+                "document_rename", "auto_route"}
+_IDEMPOTENT = _READ_ONLY | _NAVIGATION | {"document_save", "pcb_rebuild_pour"}
+for _t in TOOLS:
+    _n = _t["name"]
+    _t["annotations"] = {
+        "readOnlyHint": _n in _READ_ONLY,
+        "destructiveHint": _n in _DESTRUCTIVE,
+        "idempotentHint": _n in _IDEMPOTENT,
+        # Plugin tools act on the user's live editor / external service;
+        # relay-local doc tools are closed-world.
+        "openWorldHint": _n not in ("doc_api", "doc_format", "help_search"),
+    }
 TOOL_NAMES = {t["name"] for t in TOOLS}
 LOCAL_TOOLS = {"doc_api", "doc_format", "help_search"}
 PLUGIN_TOOLS = TOOL_NAMES - LOCAL_TOOLS

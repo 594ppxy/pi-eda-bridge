@@ -61,6 +61,24 @@ class DocToolsTest(unittest.TestCase):
         self.assertLess(out["count"], 38)
 
 
+class AnnotationsTest(unittest.TestCase):
+    def test_all_tools_have_four_boolean_hints(self):
+        for t in relay.TOOLS:
+            ann = t["annotations"]
+            for hint in ("readOnlyHint", "destructiveHint",
+                         "idempotentHint", "openWorldHint"):
+                self.assertIsInstance(ann[hint], bool, (t["name"], hint))
+            if ann["readOnlyHint"]:
+                self.assertFalse(ann["destructiveHint"], t["name"])
+
+    def test_delete_and_invoke_are_destructive(self):
+        by_name = {t["name"]: t["annotations"] for t in relay.TOOLS}
+        for name in ("invoke", "sch_delete", "pcb_delete"):
+            self.assertTrue(by_name[name]["destructiveHint"], name)
+            self.assertFalse(by_name[name]["readOnlyHint"], name)
+        self.assertTrue(by_name["ping"]["readOnlyHint"])
+
+
 class HelpersTest(unittest.TestCase):
     def test_clamp_limit(self):
         self.assertEqual(relay._clamp_limit(None, 100, 500), 100)

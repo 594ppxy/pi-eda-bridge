@@ -3,7 +3,9 @@
 > 让云端 AI 直接操控你本地的嘉立创 EDA 专业版——本地零安装 Node、不用开端口。
 > Let cloud AI drive your local EasyEDA Pro (JLCEDA) over MCP — no local Node, no open ports.
 
-**状态 / Status：v0.3.0，托管版内测中，自托管版可直接部署使用。**
+[![M8ven Score](https://m8ven.ai/badge/mcp/594ppxy/pi-eda-bridge)](https://m8ven.ai/mcp/594ppxy/pi-eda-bridge?s=readme)
+
+**状态 / Status：v0.3.0，托管版已开放（免申请，登录绑定即可用），自托管版可直接部署使用。**
 
 本项目参加嘉立创EDA AI生态热身赛（工具生态赛道）。#嘉立创EDA AI生态热身赛
 
@@ -186,9 +188,11 @@ ChatGPT / Claude 网页版：在连接器（Connectors / 自定义 MCP）里添�
 - **使用前必须绑定**：账号未绑定任何嘉立创账号时，MCP 全部工具
   （含 doc/help 文档工具）调用都会被拦截并提示先绑定；`tools/list` 仍可见。
 - 配对码一次性、10 分钟过期；设备令牌与 MCP 令牌在服务端只存哈希，可在账号页随时撤销。
-- **写开关**：插件面板「允许写操作」默认关。`invoke` 的写调用、
-  `project_create`、`document_create` 在开关关时被插件拒绝；只读工具与
-  doc/help 查询不受影响。
+- **写开关**：插件面板「允许写操作」默认关。全部写工具（`invoke` 的写调用、
+  建工程/文档、原理图与 PCB 增删改、保存同步、自动布线等）在开关关时
+  被插件拒绝；只读工具与 doc/help 查询不受影响。38 个工具均带 MCP
+  annotations（readOnly/destructive/idempotent/openWorld 四个 hint），
+  客户端可在调用前按破坏性提示用户。
 - **下单只开页**：`order_open` 仅打开下单页面，永不自动下单、付款或确认，
   提交永远由用户在编辑器里人工完成。
 - 中继日志不记录工程内容、工具参数与工具结果，只记事件类型与邮箱哈希。
