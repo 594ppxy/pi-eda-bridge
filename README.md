@@ -208,6 +208,7 @@ relay/       云端中继核心 eda_relay.py（与宿主无关）+ 独立服务
 docker-compose.yml  自托管一键启动
 docs/        官方对照表、目标验收表、演示视频大纲
 examples/    三个可运行测试案例（mock 配对 / doc_api / 真机 invoke）
+tests/       顶层离线测试（38 工具注册表 / annotations 四 hint / doc 工具）
 ```
 
 构建扩展 / Build the extension:
@@ -217,10 +218,13 @@ cd extension && npm install && npm run build
 # 产物 build/dist/pi-eda-bridge_v0.3.0.eext
 ```
 
-运行中继离线测试 / Relay offline tests（无需插件与网络）：
+运行离线测试 / Offline tests（无需插件与网络，覆盖全部 38 个工具的
+annotations 四 hint、工具注册表与 doc 工具离线调用）：
 
 ```bash
+python3 -m unittest discover -s tests -v
 python3 -m unittest discover -s relay/tests -v
+# 或 / or: python3 -m pytest tests/ relay/tests/ -v
 ```
 
 ## 路线图 / Roadmap
