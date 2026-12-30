@@ -3,7 +3,7 @@
 > 让云端 AI 直接操控你本地的嘉立创 EDA 专业版——本地零安装 Node、不用开端口。
 > Let cloud AI drive your local EasyEDA Pro (JLCEDA) over MCP — no local Node, no open ports.
 
-[![M8ven Score](https://m8ven.ai/badge/mcp/594ppxy/pi-eda-bridge)](https://m8ven.ai/mcp/594ppxy/pi-eda-bridge?s=readme)
+[![M8ven Score](https://m8ven.ai/badge/mcp/594ppxy-pi-eda-bridge-276a8q?v=9a2d6417b55ff389a88283c2be5caece)](https://m8ven.ai/mcp/594ppxy-pi-eda-bridge-276a8q?s=readme)
 
 **状态 / Status：v0.3.0，托管版已开放（免申请，登录绑定即可用），自托管版可直接部署使用。**
 
