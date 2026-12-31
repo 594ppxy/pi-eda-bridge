@@ -107,7 +107,8 @@ Existing EasyEDA MCP bridges are local-only (stdio + `ws://127.0.0.1`), so the A
 1. 在 [Pi 站](https://ppx945.cc.cd) 登录（GitHub 或邮箱验证码），到账号页生成**配对码**（10 分钟有效，一次性）。
 2. 嘉立创 EDA 专业版 → 高级 → 扩展管理器 → 导入 `pi-eda-bridge_v0.3.0.eext`，开启「允许外部交互」。
 3. 菜单「Pi 云端桥接」填入配对码（服务器默认 `wss://ppx945.cc.cd/eda-ws`），连接成功即绑定。之后自动重连。
-4. 回 Pi 账号页生成 **MCP 令牌**（只显示一次），填进 AI 客户端（见下）。
+4. 在 AI 客户端添加自定义连接器，URL 只填 `https://ppx945.cc.cd/eda-mcp`，
+   按提示跳转 Pi 登录并点「允许连接」即完成 OAuth 授权（见下）。
 
 ### B. 自托管版 / Self-hosted（通用版）
 
@@ -138,7 +139,17 @@ Cloudflare Tunnel）：插件需要 `wss://`，MCP 客户端需要 `https://`。
 ## MCP 客户端配置 / MCP client config
 
 Streamable HTTP MCP 端点：托管版 `https://ppx945.cc.cd/eda-mcp`，
-自托管换成你的域名；请求头 `Authorization: Bearer <MCP 令牌>`。
+自托管换成你的域名。
+
+**自定义连接器（推荐，OAuth）**：ChatGPT / Claude 网页版等支持自定义
+连接器的客户端，只需添加远程 MCP 服务器并填入端点 URL，认证保持默认。
+客户端会通过 `/.well-known/oauth-protected-resource` 发现授权服务器，
+动态注册后跳转到 Pi 登录授权页（托管版用 Pi 账号登录，自托管版输入
+`ADMIN_TOKEN`），点「允许连接」即完成 OAuth 2.1 + PKCE 授权，
+不用改配置、不用手动填令牌。访问令牌 1 小时过期、刷新令牌轮换。
+
+**手动令牌（备选）**：不支持 OAuth 的客户端可用账号页生成的
+`pi_eda_` 令牌，请求头 `Authorization: Bearer <MCP 令牌>`：
 
 Claude Code：
 
@@ -155,9 +166,6 @@ url = "https://ppx945.cc.cd/eda-mcp"
 http_headers = { Authorization = "Bearer <你的 MCP 令牌>" }
 ```
 
-ChatGPT / Claude 网页版：在连接器（Connectors / 自定义 MCP）里添加
-远程 MCP 服务器，URL 填端点地址，认证选 Bearer 并填 MCP 令牌
-（需公网 HTTPS 地址，自托管请先配好域名与反代）。
 
 通用 JSON 形态：
 
@@ -179,15 +187,16 @@ ChatGPT / Claude 网页版：在连接器（Connectors / 自定义 MCP）里添�
 官方本地 CLI 是「本机可信」模型；云端中继不是，所以多三层门（差异详见
 [对照表](docs/official-cli-parity.md#安全模型差异)）：
 
-- **不匿名**：配对码与 MCP 令牌都绑定实例账号（托管版为 Pi 登录账号，自托管为管理员账号）；无令牌一律 401
-  （中继本地 doc/help 工具同样要令牌）。
+- **不匿名**：OAuth 授权与手动 MCP 令牌都绑定实例账号（托管版为 Pi 登录账号，自托管为管理员账号）；
+  无有效令牌一律 401 并带 `WWW-Authenticate` 指向发现文档（中继本地 doc/help 工具同样要认证）。
+  OAuth 走授权码 + PKCE S256，动态客户端注册，访问令牌短期有效、刷新令牌轮换且复用即吊销整族。
 - **嘉立创账号一对一绑定**：每个嘉立创账号只能绑定一个账号
   （身份取官方 `getUserInfo()` 的 uuid，无 uuid 时用 username，
   服务端只存哈希）。已被其他账号绑定的嘉立创账号配对/连接会被拒绝，
   需先在原账号页解绑。插件连接时 EDA 未登录嘉立创账号也会被拒绝。
 - **使用前必须绑定**：账号未绑定任何嘉立创账号时，MCP 全部工具
   （含 doc/help 文档工具）调用都会被拦截并提示先绑定；`tools/list` 仍可见。
-- 配对码一次性、10 分钟过期；设备令牌与 MCP 令牌在服务端只存哈希，可在账号页随时撤销。
+- 配对码与 OAuth 授权码一次性、10 分钟过期；设备令牌、MCP 令牌与 OAuth 令牌在服务端只存哈希，可随时撤销。
 - **写开关**：插件面板「允许写操作」默认关。全部写工具（`invoke` 的写调用、
   建工程/文档、原理图与 PCB 增删改、保存同步、自动布线等）在开关关时
   被插件拒绝；只读工具与 doc/help 查询不受影响。38 个工具均带 MCP

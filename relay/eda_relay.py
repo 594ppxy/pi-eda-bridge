@@ -708,6 +708,7 @@ def init(db_path=None):
                 username TEXT, nickname TEXT, avatar TEXT,
                 created INTEGER, last_seen INTEGER);
             """)
+        _oauth_tables(con)
         cols = {r[1] for r in con.execute("PRAGMA table_info(eda_devices)")}
         if "binding_id" not in cols:
             con.execute("ALTER TABLE eda_devices ADD COLUMN binding_id TEXT")
@@ -1368,12 +1369,290 @@ def call_tool(email, tool, args, timeout=None):
     raise RuntimeError(str(holder.get("error") or "插件返回错误")[:500])
 
 
+# ---------------------------------------------------------------- OAuth 2.1 (MCP authorization)
+# Custom-connector flow: client discovers metadata, registers dynamically,
+# user authorizes in browser (hosted instance supplies the login session),
+# PKCE S256 required, short-lived access tokens + rotating refresh tokens.
+# Manual pi_eda_ tokens keep working alongside OAuth access tokens.
+OAUTH_ISSUER = os.environ.get("EDA_OAUTH_ISSUER", "https://ppx945.cc.cd").rstrip("/")
+OAUTH_RESOURCE = os.environ.get("EDA_OAUTH_RESOURCE", OAUTH_ISSUER + "/eda-mcp")
+OAUTH_SCOPE = "mcp"
+OAUTH_CODE_TTL = 600
+OAUTH_ACCESS_TTL = 3600
+OAUTH_REFRESH_TTL = 30 * 86400
+
+
+def _oauth_tables(con):
+    con.executescript(
+        """
+        CREATE TABLE IF NOT EXISTS oauth_clients(
+            client_id TEXT PRIMARY KEY, secret_hash TEXT,
+            redirect_uris TEXT, client_name TEXT, created INTEGER);
+        CREATE TABLE IF NOT EXISTS oauth_codes(
+            code_hash TEXT PRIMARY KEY, client_id TEXT, user_email TEXT,
+            redirect_uri TEXT, code_challenge TEXT, scope TEXT,
+            expires INTEGER, used INTEGER DEFAULT 0);
+        CREATE TABLE IF NOT EXISTS oauth_tokens(
+            token_hash TEXT PRIMARY KEY, kind TEXT, client_id TEXT,
+            user_email TEXT, scope TEXT, family TEXT,
+            expires INTEGER, revoked INTEGER DEFAULT 0, created INTEGER);
+        """)
+
+
+def oauth_protected_resource_metadata():
+    return {"resource": OAUTH_RESOURCE,
+            "authorization_servers": [OAUTH_ISSUER],
+            "scopes_supported": [OAUTH_SCOPE],
+            "bearer_methods_supported": ["header"],
+            "resource_name": "Pi EDA Bridge"}
+
+
+def oauth_authorization_server_metadata():
+    return {"issuer": OAUTH_ISSUER,
+            "authorization_endpoint": OAUTH_ISSUER + "/oauth/authorize",
+            "token_endpoint": OAUTH_ISSUER + "/oauth/token",
+            "registration_endpoint": OAUTH_ISSUER + "/oauth/register",
+            "revocation_endpoint": OAUTH_ISSUER + "/oauth/revoke",
+            "response_types_supported": ["code"],
+            "grant_types_supported": ["authorization_code", "refresh_token"],
+            "code_challenge_methods_supported": ["S256"],
+            "token_endpoint_auth_methods_supported": ["none", "client_secret_post", "client_secret_basic"],
+            "scopes_supported": [OAUTH_SCOPE]}
+
+
+def _valid_redirect_uri(uri):
+    from urllib.parse import urlparse as _up
+    if not isinstance(uri, str) or len(uri) > 2048 or "#" in uri:
+        return False
+    u = _up(uri)
+    if u.scheme == "https" and u.netloc:
+        return True
+    # loopback for native/desktop clients (RFC 8252)
+    return u.scheme == "http" and u.hostname in ("localhost", "127.0.0.1", "::1")
+
+
+def oauth_register(body):
+    """Dynamic client registration (RFC 7591). Returns (status, obj)."""
+    if not isinstance(body, dict):
+        return 400, {"error": "invalid_client_metadata"}
+    uris = body.get("redirect_uris") or []
+    if not isinstance(uris, list) or not uris or len(uris) > 10 or \
+            not all(_valid_redirect_uri(u) for u in uris):
+        return 400, {"error": "invalid_redirect_uri",
+                     "error_description": "redirect_uris must be https (or http loopback), no fragment"}
+    grants = body.get("grant_types") or ["authorization_code", "refresh_token"]
+    if not set(grants) <= {"authorization_code", "refresh_token"}:
+        return 400, {"error": "invalid_client_metadata",
+                     "error_description": "only authorization_code / refresh_token grants"}
+    auth_method = body.get("token_endpoint_auth_method") or "none"
+    if auth_method not in ("none", "client_secret_post", "client_secret_basic"):
+        return 400, {"error": "invalid_client_metadata"}
+    client_id = "pi_client_" + secrets.token_urlsafe(18)
+    secret = None
+    if auth_method != "none":
+        secret = secrets.token_urlsafe(32)
+    name = str(body.get("client_name") or "MCP client")[:80]
+    now = int(time.time())
+    with _db_lock:
+        con = _connect(); _oauth_tables(con)
+        con.execute("INSERT INTO oauth_clients VALUES(?,?,?,?,?)",
+                    (client_id, _hash("oauth-secret", secret) if secret else None,
+                     json.dumps(uris), name, now))
+        con.commit(); con.close()
+    _log("oauth_client_registered")
+    out = {"client_id": client_id, "client_id_issued_at": now,
+           "redirect_uris": uris, "grant_types": list(grants),
+           "response_types": ["code"], "token_endpoint_auth_method": auth_method,
+           "client_name": name, "scope": OAUTH_SCOPE}
+    if secret:
+        out["client_secret"] = secret
+        out["client_secret_expires_at"] = 0
+    return 201, out
+
+
+def oauth_validate_authorize(params):
+    """Validate authorize params. Returns (client_dict, error_obj_or_None).
+    On error the caller must NOT redirect (invalid client/redirect_uri)."""
+    client_id = params.get("client_id") or ""
+    redirect_uri = params.get("redirect_uri") or ""
+    with _db_lock:
+        con = _connect(); _oauth_tables(con)
+        row = con.execute("SELECT * FROM oauth_clients WHERE client_id=?",
+                          (client_id,)).fetchone()
+        con.close()
+    if not row:
+        return None, {"error": "invalid_client",
+                      "error_description": "unknown client_id; register first"}
+    client = {"client_id": row["client_id"], "client_name": row["client_name"],
+              "redirect_uris": json.loads(row["redirect_uris"])}
+    if redirect_uri not in client["redirect_uris"]:
+        return None, {"error": "invalid_request",
+                      "error_description": "redirect_uri not registered"}
+    def redir_err(err, desc):
+        return client, {"error": err, "error_description": desc, "redirect": True}
+    if params.get("response_type") != "code":
+        return redir_err("unsupported_response_type", "only response_type=code")
+    challenge = params.get("code_challenge") or ""
+    if not challenge or params.get("code_challenge_method") != "S256":
+        return redir_err("invalid_request", "PKCE S256 code_challenge required")
+    scope = params.get("scope") or OAUTH_SCOPE
+    if not set(scope.split()) <= {OAUTH_SCOPE}:
+        return redir_err("invalid_scope", "only scope=mcp")
+    resource = params.get("resource")
+    if resource and resource.rstrip("/") != OAUTH_RESOURCE.rstrip("/"):
+        return redir_err("invalid_target", "resource must be " + OAUTH_RESOURCE)
+    return client, None
+
+
+def oauth_create_code(client_id, user_email, redirect_uri, code_challenge, scope):
+    code = "pi_code_" + secrets.token_urlsafe(32)
+    now = int(time.time())
+    with _db_lock:
+        con = _connect(); _oauth_tables(con)
+        con.execute("INSERT INTO oauth_codes VALUES(?,?,?,?,?,?,?,0)",
+                    (_hash("oauth-code", code), client_id, user_email,
+                     redirect_uri, code_challenge, scope or OAUTH_SCOPE,
+                     now + OAUTH_CODE_TTL))
+        con.commit(); con.close()
+    _log("oauth_code_issued", user_email)
+    return code
+
+
+def _oauth_issue_tokens(con, client_id, user_email, scope, family=None):
+    now = int(time.time())
+    family = family or uuid.uuid4().hex
+    access = "pi_oauth_" + secrets.token_urlsafe(32)
+    refresh = "pi_refresh_" + secrets.token_urlsafe(32)
+    con.execute("INSERT INTO oauth_tokens VALUES(?,?,?,?,?,?,?,?,?)",
+                (_hash("oauth-access", access), "access", client_id, user_email,
+                 scope, family, now + OAUTH_ACCESS_TTL, 0, now))
+    con.execute("INSERT INTO oauth_tokens VALUES(?,?,?,?,?,?,?,?,?)",
+                (_hash("oauth-refresh", refresh), "refresh", client_id, user_email,
+                 scope, family, now + OAUTH_REFRESH_TTL, 0, now))
+    return {"access_token": access, "token_type": "Bearer",
+            "expires_in": OAUTH_ACCESS_TTL, "refresh_token": refresh,
+            "scope": scope}
+
+
+def _oauth_client_auth(con, form, basic_auth):
+    """Returns client_id or None. Public clients (no secret) pass with id only."""
+    client_id = form.get("client_id") or ""
+    secret = form.get("client_secret") or ""
+    if basic_auth:
+        import base64 as _b64
+        from urllib.parse import unquote_plus as _uq
+        try:
+            raw = _b64.b64decode(basic_auth).decode()
+            cid, _, sec = raw.partition(":")
+            client_id, secret = _uq(cid), _uq(sec)
+        except Exception:
+            return None
+    row = con.execute("SELECT secret_hash FROM oauth_clients WHERE client_id=?",
+                      (client_id,)).fetchone()
+    if not row:
+        return None
+    if row["secret_hash"]:
+        if not secret or not hmac.compare_digest(
+                row["secret_hash"], _hash("oauth-secret", secret)):
+            return None
+    return client_id
+
+
+def oauth_token(form, basic_auth=None):
+    """Token endpoint. form: dict of strings. Returns (status, obj)."""
+    grant = form.get("grant_type") or ""
+    now = int(time.time())
+    with _db_lock:
+        con = _connect(); _oauth_tables(con)
+        client_id = _oauth_client_auth(con, form, basic_auth)
+        if not client_id:
+            con.close()
+            return 401, {"error": "invalid_client"}
+        if grant == "authorization_code":
+            code = form.get("code") or ""
+            row = con.execute("SELECT * FROM oauth_codes WHERE code_hash=?",
+                              (_hash("oauth-code", code),)).fetchone()
+            if not row or row["used"] or row["expires"] < now or \
+                    row["client_id"] != client_id:
+                con.close(); return 400, {"error": "invalid_grant"}
+            if (form.get("redirect_uri") or "") != row["redirect_uri"]:
+                con.close(); return 400, {"error": "invalid_grant",
+                                          "error_description": "redirect_uri mismatch"}
+            verifier = form.get("code_verifier") or ""
+            digest = hashlib.sha256(verifier.encode()).digest()
+            import base64 as _b64
+            calc = _b64.urlsafe_b64encode(digest).rstrip(b"=").decode()
+            if not verifier or not hmac.compare_digest(calc, row["code_challenge"]):
+                con.close(); return 400, {"error": "invalid_grant",
+                                          "error_description": "PKCE verification failed"}
+            con.execute("UPDATE oauth_codes SET used=1 WHERE code_hash=?",
+                        (row["code_hash"],))
+            out = _oauth_issue_tokens(con, client_id, row["user_email"], row["scope"])
+            con.commit(); con.close()
+            _log("oauth_token_issued", row["user_email"])
+            return 200, out
+        if grant == "refresh_token":
+            refresh = form.get("refresh_token") or ""
+            row = con.execute("SELECT * FROM oauth_tokens WHERE token_hash=? AND kind='refresh'",
+                              (_hash("oauth-refresh", refresh),)).fetchone()
+            if not row or row["expires"] < now or row["client_id"] != client_id:
+                con.close(); return 400, {"error": "invalid_grant"}
+            if row["revoked"]:
+                # refresh-token reuse: kill the whole family
+                con.execute("UPDATE oauth_tokens SET revoked=1 WHERE family=?",
+                            (row["family"],))
+                con.commit(); con.close()
+                _log("oauth_refresh_reuse", row["user_email"])
+                return 400, {"error": "invalid_grant",
+                             "error_description": "refresh token reuse detected"}
+            con.execute("UPDATE oauth_tokens SET revoked=1 WHERE token_hash=?",
+                        (row["token_hash"],))
+            out = _oauth_issue_tokens(con, client_id, row["user_email"],
+                                      row["scope"], family=row["family"])
+            con.commit(); con.close()
+            _log("oauth_token_refreshed", row["user_email"])
+            return 200, out
+        con.close()
+        return 400, {"error": "unsupported_grant_type"}
+
+
+def oauth_revoke(form, basic_auth=None):
+    with _db_lock:
+        con = _connect(); _oauth_tables(con)
+        client_id = _oauth_client_auth(con, form, basic_auth)
+        token = form.get("token") or ""
+        if client_id and token:
+            for kind in ("oauth-access", "oauth-refresh"):
+                con.execute("UPDATE oauth_tokens SET revoked=1 "
+                            "WHERE token_hash=? AND client_id=?",
+                            (_hash(kind, token), client_id))
+            con.commit()
+        con.close()
+    return 200, {}
+
+
+def _user_by_oauth_token(token):
+    if not token or not token.startswith("pi_oauth_"):
+        return None
+    now = int(time.time())
+    with _db_lock:
+        con = _connect(); _oauth_tables(con)
+        row = con.execute(
+            "SELECT user_email, expires, revoked FROM oauth_tokens "
+            "WHERE token_hash=? AND kind='access'",
+            (_hash("oauth-access", token),)).fetchone()
+        con.close()
+    if not row or row["revoked"] or row["expires"] < now:
+        return None
+    return row["user_email"]
+
+
 # ---------------------------------------------------------------- MCP over HTTP
 
 def mcp_info():
     return {"name": "pi-eda-bridge", "version": VERSION,
             "transport": "streamable-http",
-            "auth": "bearer (pi_eda_ token)",
+            "auth": "OAuth 2.1 (custom connector) or bearer pi_eda_ token",
             "tools": [t["name"] for t in TOOLS],
             "localTools": sorted(LOCAL_TOOLS),
             "note": "需先绑定嘉立创账号（每个嘉立创账号只能绑定一个账号）并生成 MCP 令牌；"
@@ -1385,10 +1664,10 @@ def mcp_request(auth_header, req):
     token = ""
     if auth_header and auth_header.startswith("Bearer "):
         token = auth_header[7:].strip()
-    email = _user_by_mcp_token(token)
+    email = _user_by_mcp_token(token) or _user_by_oauth_token(token)
     if not email:
         return 401, {"jsonrpc": "2.0", "id": None,
-                     "error": {"code": -32001, "message": "unauthorized: 需要有效的 pi_eda_ 令牌"}}
+                     "error": {"code": -32001, "message": "unauthorized: 需要 OAuth 授权或有效的 pi_eda_ 令牌"}}
     if not isinstance(req, dict):
         return 400, {"jsonrpc": "2.0", "id": None,
                      "error": {"code": -32700, "message": "parse error"}}
